@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fsrcnnx-cudnn"
+version = "0.1.0a0"
+description = "Run mpv FSRCNNX user shaders as a chain of cuDNN graphs in a VapourSynth filter graph"
+requires-python = ">=3.12"
+license = { text = "LGPL-3.0-or-later" }
+authors = [{ name = "Cryspia" }]
+
+# Runtime deps come from a working CUDA + cuDNN + PyTorch + VapourSynth
+# install. See README for the explicit list. This pyproject is for
+# editable install + tooling discovery only.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools]
+packages = [
+    "fsrcnnx_cudnn",
+    "fsrcnnx_cudnn.extract",
+    "fsrcnnx_cudnn.model",
+    "fsrcnnx_cudnn.validate",
+    "fsrcnnx_cudnn.legacy",
+]
+package-dir = { "fsrcnnx_cudnn" = "src/fsrcnnx_cudnn" }
