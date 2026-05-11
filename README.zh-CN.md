@@ -107,7 +107,7 @@ tar -xzf /tmp/fsrcnnx-cudnn.tar.gz -C ~/.config/mpv/scripts/
 ```
 
 完事 —— **不用改 `mpv.conf`**。bundle 里有一个 lua 脚本
-（`fsrcnnx_auto.lua`），mpv 会自动从 `scripts/` 目录加载。每
+（`main.lua`），mpv 会自动从 `scripts/` 目录加载。每
 打开一个文件，它会：
 
 1. 从 mpv 读源视频的 `(width, height)` 和显示器的
@@ -137,7 +137,7 @@ mpv ...
 
 ```
 fsrcnnx-cudnn/
-├── fsrcnnx_auto.lua         # mpv lua —— 自动读取尺寸 + 写 vpy + 设 vf
+├── main.lua         # mpv lua —— 自动读取尺寸 + 写 vpy + 设 vf
 ├── fsrcnnx_sr.vpy           # 静态备用 .vpy（不走 lua 时使用）
 ├── fsrcnnx_current.vpy      # ← 由 lua 在每次文件加载时重写（gitignore）
 ├── fsrcnnx_cudnn/           # Python 包（让 vpy 能 import 到）
@@ -415,7 +415,7 @@ fsrcnnx-cudnn/
 │   └── legacy/{build_trt,export_onnx}.py
 ├── examples/
 │   ├── fsrcnnx_sr.vpy                        # 直接拿来用的静态 vapoursynth 脚本（env 设目标）
-│   └── fsrcnnx_auto.lua                      # mpv lua：自动检测 + 每文件重写 vpy
+│   └── main.lua                      # mpv lua：自动检测 + 每文件重写 vpy
 ├── assets/                                   # 本地测试图 + 视频（.gitignore）
 └── LEGACY.zh-CN.md                           # TensorRT 路径的故事
 ```
