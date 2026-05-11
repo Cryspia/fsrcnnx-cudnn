@@ -43,20 +43,22 @@ vapoursynth 多 filter 调度开销，不是 kernel 本身计算差。
 数据是 3 次运行的平均（`warm=25, n=30`）。首次调用延迟更高，跑
 任何新的 vapoursynth 滤镜图前给 ≥ 20 帧 warmup 再读时间数据。
 
-## 不同硬件配置的取舍
+## 硬件背景
 
-测试机是 DGX Spark（Grace+Blackwell，NVLink-C2C 统一内存，刻意
-偏 GPU 强 CPU 弱的配置）。其他硬件上 kernel 选择的权衡会变：
+测试机是 DGX Spark（Grace+Blackwell，NVLink-C2C，CPU/GPU 统一
+内存）。CPU chroma 路径和 GPU 上的 cuDNN luma SR 是并行跑的——
+合并 wall-time 是 `max(CPU_chroma, GPU_SR)`，不是相加。Grace 那
+20 核 ARM + zimg NEON 在这里完全跟得上。其他硬件上 kernel 选择
+的权衡：
 
 - **PCIe 独显 + 强 x86 桌面 CPU**：GPU chroma kernel 每帧多
   ~1-2 ms PCIe 上下行；强 CPU 跑 zimg Lanczos（AVX2/AVX-512）
-  chroma 分辨率上 2-3 ms。**CPU 路径相对优势比 GB10 上更明显**——
+  chroma 分辨率上 2-3 ms。CPU 路径相对优势在这种机器上更明显——
   Lanczos 默认更合适。
-- **DGX Spark / 弱 ARM CPU**：CPU 是受限资源。Lanczos 链上其他
-  CPU-heavy filter（比如实时 mpv 管线里 RIFE 60 fps 输出）会吃
-  掉源帧间隔的预算。改 `Bicubic` 可以拿回 ~5% 余量。具体：链
-  `rife_yuv` 60 fps 输出时 Bicubic ~15.9 ms / 输出帧 vs Lanczos
-  ~16.6 ms（60 fps 目标 = 16.67 ms / 帧）。
+- **DGX Spark / Grace ARM CPU**：zimg NEON 跑 Lanczos 跟 cuDNN
+  SR 并行得很干净；在链 `rife_yuv` 60 fps 输出的测试里，Bicubic
+  和 Lanczos 之间任一方向的差都 <1 ms/帧。只有当周边 filter 图
+  实测把 CPU 饿到时才挑 `Bicubic`。
 
 ## 为什么 vapoursynth-cuDNN 优于 libplacebo-GLSL
 

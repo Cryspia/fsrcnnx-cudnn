@@ -54,22 +54,21 @@ trusting the timing of any new vapoursynth filter graph.
 ## Hardware sketch
 
 The benchmarks ran on a DGX Spark (Grace+Blackwell, NVLink-C2C
-unified memory between CPU and GPU) — a deliberately
-weak-CPU-relative-to-GPU configuration. The kernel-choice tradeoffs
-shift on other hardware:
+unified memory between CPU and GPU). The CPU chroma path runs in
+parallel with the cuDNN luma SR on GPU — combined wall time is
+`max(CPU_chroma, GPU_SR)`, not their sum. Grace's 20-core ARM with
+zimg NEON keeps up here. Kernel-choice tradeoffs on other hardware:
 
 - **Discrete PCIe GPU + strong x86 desktop CPU.** GPU chroma
   kernels pay ~1-2 ms PCIe round-trip per chroma plane; CPU
   `Lanczos` via zimg AVX2/AVX-512 takes 2-3 ms at chroma
-  resolution. The CPU path's relative advantage *grows* on these
-  systems — Lanczos default fits even better.
-- **DGX Spark / weak ARM CPU.** CPU is the constrained resource.
-  Lanczos chained with other CPU-heavy filters (e.g. RIFE in a
-  realtime mpv pipeline at 60 fps output) eats into the
-  per-source-frame budget. Switching to `Bicubic` recovers ~5%
-  headroom. Concretely: chained with `rife_yuv` 60 fps output,
-  Bicubic ~15.9 ms / output frame vs Lanczos ~16.6 ms (60-fps
-  target = 16.67 ms / frame).
+  resolution. The CPU path's relative advantage is even bigger on
+  these systems — Lanczos default is the right call.
+- **DGX Spark / Grace ARM CPU.** Lanczos via zimg NEON parallelises
+  cleanly with the cuDNN SR work; we measure <1 ms/frame difference
+  versus GPU `Bicubic` in either direction on the chained
+  `rife_yuv` 60 fps test. Pick `Bicubic` only if the surrounding
+  filter graph has measurably starved the CPU.
 
 ## Why vapoursynth-cuDNN over libplacebo-GLSL
 

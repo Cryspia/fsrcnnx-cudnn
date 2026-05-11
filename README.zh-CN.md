@@ -76,19 +76,16 @@ slot ——详见 [PERFORMANCE.zh-CN.md](./PERFORMANCE.zh-CN.md)。
 
 #### chroma kernel 怎么选
 
-默认 `Lanczos` 适合一般桌面环境（PCIe 独显 + 强 CPU + FSRCNNX
-是图里唯一或近乎唯一的 filter）。这台硬件上 warmup 之后所有
-kernel 的差距全部在 ~10% 以内。
+默认 `Lanczos` 是所有测试过的硬件上的推荐选项，包括 DGX Spark。
+zimg 的 NEON / AVX2 / AVX-512 路径让 chroma 在 CPU 上跑、和 cuDNN
+luma SR 在 GPU 上并行 —— 总 wall-time 是 `max(CPU_chroma, GPU_SR)`，
+不是相加。warmup 之后所有 kernel 之间差距都在 ~10% 以内。
 
-**只在以下两个条件**同时成立时显式传 `chroma_kernel="Bicubic"`：
-
-1. 弱 CPU（比如 DGX Spark 的 20 核 ARM）
-2. `fsrcnnx_yuv` 链进其他 CPU 重负载 filter（RIFE、denoise…）
-   且跑高帧率
-
-那种组合下 GPU `Bicubic` 把 chroma 工作搬走、把 CPU 让给其他
-filter 的平面 I/O，能拿回 ~5% 余量。具体每 variant 的数据 +
-warmup 方法学见 [PERFORMANCE.zh-CN.md](./PERFORMANCE.zh-CN.md#chroma-kernel-对比gb10)。
+只有当 `fsrcnnx_yuv` 同时和其他 CPU-heavy filter 链在一起（高帧率
+下 RIFE、denoise 等），并且**实测**到 CPU 是瓶颈时，才传
+`chroma_kernel="Bicubic"` —— GPU `F.interpolate` 把 chroma 搬走，
+CPU 让给其他 filter 的平面 I/O。具体每 variant 的数据 + warmup
+方法学见 [PERFORMANCE.zh-CN.md](./PERFORMANCE.zh-CN.md#chroma-kernel-对比gb10)。
 
 ## 快速开始 — 把 release 装进 mpv
 

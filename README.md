@@ -87,20 +87,18 @@ for the reasoning.
 
 #### Choice of chroma kernel
 
-Default `Lanczos` is a good fit for general desktop use (PCIe GPU +
-strong CPU + FSRCNNX as the only or near-only filter). All kernels
-land within ~10% of each other on this hardware after warmup.
+Default `Lanczos` is the recommended choice on every system we've
+benchmarked, including DGX Spark. zimg's NEON / AVX2 / AVX-512 path
+runs chroma on CPU concurrently with the cuDNN luma SR on GPU — total
+wall time is `max(CPU_chroma, GPU_SR)`, not their sum. After warmup
+all kernels land within ~10% of each other.
 
-Pass `chroma_kernel="Bicubic"` only when both of these hold:
-
-1. Weak CPU (e.g. DGX Spark's 20-core ARM at mobile per-core perf)
-2. `fsrcnnx_yuv` chained with other CPU-heavy filters (RIFE,
-   denoise, …) at high frame rate
-
-In that combination the GPU `Bicubic` path frees the CPU for the
-other filters' plane I/O, recovering ~5% headroom. See
+Pass `chroma_kernel="Bicubic"` only when `fsrcnnx_yuv` is chained
+with other CPU-heavy filters at high frame rate and you've measured
+CPU bandwidth being the bottleneck — routing chroma through GPU
+`F.interpolate` frees the CPU for the other filters' plane I/O. See
 [PERFORMANCE.md](./PERFORMANCE.md#chroma-kernel-comparison-gb10) for
-the per-variant numbers and the warmup methodology.
+per-variant numbers and the warmup methodology.
 
 ## Quickstart — installing a release into mpv
 
