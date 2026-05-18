@@ -348,6 +348,7 @@ def fsrcnnx_yuv_auto(
     family: str = "16-layer",
     device: str | torch.device = "cuda",
     chroma_kernel: str = "Lanczos",
+    output_subsampling: tuple[int, int] | None = None,
 ) -> vs.VideoNode:
     """Convenience wrapper around `fsrcnnx_yuv` that picks the right
     variant automatically based on `source / target` ratio.
@@ -372,6 +373,7 @@ def fsrcnnx_yuv_auto(
         chroma_kernel=chroma_kernel,
         target_width=target_width,
         target_height=target_height,
+        output_subsampling=output_subsampling,
     )
 
 
@@ -389,6 +391,7 @@ def fsrcnnx_yuv(
     target_width: int | None = None,
     target_height: int | None = None,
     min_ratio: float = 1.3,
+    output_subsampling: tuple[int, int] | None = None,
 ) -> vs.VideoNode:
     """2× / 3× / 4× super-resolve a YUV clip. Luma runs through
     FSRCNNX (cuDNN or legacy TRT); chroma is upscaled to preserve
@@ -403,6 +406,15 @@ def fsrcnnx_yuv(
     shader's `//!WHEN OUTPUT/LUMA > min_ratio` gate. See
     `fsrcnnx_luma` for details. If the gate fails the input clip is
     returned unchanged (no upscale anywhere).
+
+    `output_subsampling`: optional ``(sub_w, sub_h)`` override for
+    output chroma subsampling. ``None`` (default) keeps the input
+    clip's subsampling. Use case: caller feeds 4:4:4 (e.g. RGB→YUV
+    chain that skipped chroma downsample) but the consumer wants
+    4:2:0 — pass ``(1, 1)`` to fold the chroma resize into the same
+    fused F.interpolate as the SR pass. When input chroma already
+    sits at the target output chroma resolution this becomes an
+    identity resample (one fewer chroma round-trip).
     """
     if clip.format is None or clip.format.color_family != vs.YUV:
         raise vs.Error("fsrcnnx_yuv: input clip must be YUV")
@@ -410,15 +422,28 @@ def fsrcnnx_yuv(
         return clip
     if clip.format.num_planes != 3:
         raise vs.Error(f"fsrcnnx_yuv: expected 3 planes, got {clip.format.num_planes}")
+    if output_subsampling is not None and chroma_kernel not in _GPU_CHROMA_MODES:
+        raise vs.Error(
+            "fsrcnnx_yuv: output_subsampling override requires a GPU "
+            "chroma kernel (Bicubic / Bilinear / Point); got "
+            f"{chroma_kernel!r}. The split path resizes chroma via "
+            "vapoursynth zimg and would need a separate resampler to "
+            "fold the subsampling change in."
+        )
 
     core = vs.core
     dev = torch.device(device)
     use_cudnn = engine_path is None
 
-    # Fast path: cuDNN backend + GPU-supported chroma kernel + integer
-    # YUV (most streaming content). Single ModifyFrame callback that
-    # uploads YUV once, runs SR + chroma upsample, writes back via the
-    # int16 direct-buffer trick — no CPU pixel passes.
+    # Fused (all-GPU) path: cuDNN backend + GPU-supported chroma kernel
+    # + integer YUV (most streaming content). Single ModifyFrame
+    # callback uploads YUV once, runs luma SR + GPU chroma upsample,
+    # writes back via the int16 direct-buffer trick — no CPU pixel
+    # passes. Serial on the GPU. Not necessarily faster than the
+    # split path: zimg chroma running on CPU often overlaps with the
+    # GPU luma SR (heterogeneous parallelism) and wins on overall
+    # latency; pick this path when CPU is contended or when the
+    # caller specifically wants a single-stream GPU pipeline.
     fast_kernel = _GPU_CHROMA_MODES.get(chroma_kernel)
     can_fast = (
         use_cudnn
@@ -434,14 +459,30 @@ def fsrcnnx_yuv(
         scale = runner.scale
         out_w = clip.width * scale
         out_h = clip.height * scale
-        sub_w, sub_h = clip.format.subsampling_w, clip.format.subsampling_h
+        if output_subsampling is not None:
+            sub_w, sub_h = output_subsampling
+        else:
+            sub_w, sub_h = clip.format.subsampling_w, clip.format.subsampling_h
         chroma_w_out = out_w >> sub_w
         chroma_h_out = out_h >> sub_h
 
-        out_clip = core.std.BlankClip(
-            clip=clip, width=out_w, height=out_h,
-            length=clip.num_frames, keep=True,
-        )
+        in_sub = (clip.format.subsampling_w, clip.format.subsampling_h)
+        if output_subsampling is not None and output_subsampling != in_sub:
+            out_format = core.query_video_format(
+                clip.format.color_family,
+                clip.format.sample_type,
+                clip.format.bits_per_sample,
+                sub_w, sub_h,
+            )
+            out_clip = core.std.BlankClip(
+                clip=clip, width=out_w, height=out_h,
+                format=out_format.id, length=clip.num_frames, keep=True,
+            )
+        else:
+            out_clip = core.std.BlankClip(
+                clip=clip, width=out_w, height=out_h,
+                length=clip.num_frames, keep=True,
+            )
         max_val = float((1 << clip.format.bits_per_sample) - 1)
 
         @torch.inference_mode()
@@ -480,9 +521,13 @@ def fsrcnnx_yuv(
         # expects to round-trip it; without this the chain crashes.
         return out.std.CopyFrameProps(prop_src=clip)
 
-    # Slow path: split planes, fsrcnnx_luma on Y, vapoursynth resize on chroma.
-    # Hits when caller passed engine_path (legacy TRT) or chose a chroma
-    # kernel PyTorch's F.interpolate doesn't implement (Lanczos etc.).
+    # Split (heterogeneous-parallel) path: split planes, fsrcnnx_luma
+    # on Y (GPU), vapoursynth resize on chroma (CPU/zimg). The CPU
+    # chroma resize runs concurrently with the GPU luma SR — at 4K
+    # this typically wins on wall-clock vs. the all-GPU fused path
+    # because we're using cores that would otherwise idle. Hits when
+    # caller passed engine_path (legacy TRT) or chose a chroma kernel
+    # PyTorch's F.interpolate doesn't implement (Lanczos etc.).
     y = core.std.ShufflePlanes(clip, planes=0, colorfamily=vs.GRAY)
     u = core.std.ShufflePlanes(clip, planes=1, colorfamily=vs.GRAY)
     v = core.std.ShufflePlanes(clip, planes=2, colorfamily=vs.GRAY)
