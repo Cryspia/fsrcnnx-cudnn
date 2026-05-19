@@ -80,6 +80,14 @@ def _load_cudnn_runner(weights_npz: Path, variant_name: str,
         if cached is not None:
             return cached
         runner = FSRCNNXcuDNNRunner(weights_npz, variant_name, H=H, W=W, device=device)
+        # cuDNN graph warmup with zeros — first forward call compiles
+        # the cuDNN execution plan (~50-200 ms one-shot per shape).
+        # Doing it here amortises the cost onto filter-load time
+        # instead of mpv's first inference request.
+        with torch.inference_mode():
+            _z = torch.zeros(1, 1, H, W, dtype=torch.float32, device=device)
+            runner.forward(_z).clamp_(0, 1)
+            torch.cuda.synchronize(device=device)
         _runner_cache[key] = runner
         return runner
 
@@ -133,10 +141,9 @@ def _write_plane_gpu(
 
     max_val = _max_for_format(fmt)
     if arr.itemsize == 1:
-        # 8-bit YUV (or sub-byte that pillow/zimg widened to uint8):
-        # the destination plane is uint8. PyTorch supports uint8 GPU→CPU
-        # copy_ directly, so we don't need the int16 reinterpret trick
-        # (which would halve the plane width).
+        # 8-bit YUV: destination plane is uint8. PyTorch supports uint8
+        # GPU→CPU copy_ directly, so we don't need the int16 reinterpret
+        # trick (which would halve the plane width).
         q = (tensor * max_val + 0.5).clamp_(0, max_val).to(torch.uint8)
         dst_t = torch.from_numpy(arr)
         dst_t.copy_(q)
@@ -418,7 +425,7 @@ def fsrcnnx_yuv(
     ``Bicubic`` / ``Bilinear`` / ``Point`` to route chroma through
     GPU ``F.interpolate`` when the CPU is contended by other
     filters. Pass ``KrigBilateral`` for the high-quality luma-guided
-    kriging upscaler (PyTorch port of igv's ``KrigBilateral.glsl``).
+    kriging upscaler (CUDA port of igv's ``KrigBilateral.glsl``).
     See PERFORMANCE.md for the measurement breakdown. The
     ``KrigBilateral`` and ``Bicubic`` / ``Bilinear`` / ``Point``
     modes all require the all-GPU fused path: cuDNN backend (no
@@ -549,16 +556,19 @@ def fsrcnnx_yuv(
             y_sr = runner.forward(y_norm).clamp_(0.0, 1.0)
 
             if use_krig:
-                # KrigBilateral's CUDA kernel is fp16-native; pass the
-                # post-SR luma (already fp16 from the cuDNN runner) and
-                # cast chroma down from fp32 once. Output is fp16 too —
-                # _write_plane_gpu handles either dtype on quantize.
-                y_sr_h = y_sr.to(torch.float16) if y_sr.dtype != torch.float16 else y_sr
-                uv_in = torch.cat([u_norm, v_norm], dim=1).to(torch.float16)
-                uv_up = krig_bilateral_chroma(y_sr_h, uv_in, chroma_h_out, chroma_w_out)
-                uv_up.clamp_(0.0, 1.0)
-                u_up = uv_up[:, 0:1]
-                v_up = uv_up[:, 1:2]
+                # KrigBilateral's CUDA kernel is fp16-native. Pre-allocate
+                # fp16 output buffers so krig_bilateral_chroma writes
+                # straight into them (zero-copy mode, no internal
+                # torch.stack). y_sr is already fp16 from the cuDNN
+                # runner; u_norm/v_norm get cast inside the wrapper.
+                u_up = torch.empty((1, 1, chroma_h_out, chroma_w_out),
+                                    device=dev, dtype=torch.float16)
+                v_up = torch.empty_like(u_up)
+                krig_bilateral_chroma(
+                    y_sr, u_norm, v_norm, u_out=u_up, v_out=v_up,
+                )
+                u_up.clamp_(0.0, 1.0)
+                v_up.clamp_(0.0, 1.0)
             else:
                 interp_kw = dict(size=(chroma_h_out, chroma_w_out), mode=fast_kernel)
                 if fast_kernel != "nearest":

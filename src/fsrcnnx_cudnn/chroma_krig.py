@@ -260,68 +260,137 @@ def precompile() -> None:
     _get_cuda_ext()
 
 
+def _as_4d(t: torch.Tensor) -> torch.Tensor:
+    """Treat either (H, W) or (1, 1, H, W) inputs uniformly. The internal
+    helpers (e.g. `_lowres_y_blackman`) expect 4D; the CUDA kernel reads
+    flat 2D views. Coercion is cheap (no-op view in both cases)."""
+    return t.unsqueeze(0).unsqueeze(0) if t.dim() == 2 else t
+
+
 def _krig_chroma_cuda(
     y_hi: torch.Tensor,
-    uv_in: torch.Tensor,
-    h_out: int,
-    w_out: int,
-) -> torch.Tensor:
-    """Native CUDA stage 3, sandwiched between stages 1 (Blackman LOWRES_Y
-    in PyTorch) and 2 (bilinear guide via F.interpolate). Single-batch."""
-    assert y_hi.is_cuda and uv_in.is_cuda
-    assert y_hi.shape[0] == 1 and uv_in.shape[0] == 1
-    in_dtype = uv_in.dtype
-    y_hi_h = y_hi.to(torch.float16)
-    uv_in_h = uv_in.to(torch.float16)
+    u_in: torch.Tensor,
+    v_in: torch.Tensor,
+    u_out: torch.Tensor,
+    v_out: torch.Tensor,
+) -> None:
+    """In-place kernel launch. `u_out` / `v_out` are written to directly
+    when they're already fp16; otherwise the kernel targets a small fp16
+    scratch and we cast-copy at the end. All shapes have been validated
+    by the public dispatcher above."""
+    y_hi_4d = _as_4d(y_hi).to(torch.float16)
+    u_in_4d = _as_4d(u_in).to(torch.float16)
+    v_in_4d = _as_4d(v_in).to(torch.float16)
 
-    h_in, w_in = uv_in_h.shape[-2], uv_in_h.shape[-1]
-    H_hi, W_hi = y_hi_h.shape[-2], y_hi_h.shape[-1]
-    ey_in, var_in = _lowres_y_blackman(y_hi_h, h_in, w_in)
+    h_in, w_in = u_in_4d.shape[-2], u_in_4d.shape[-1]
+    H_hi, W_hi = y_hi_4d.shape[-2], y_hi_4d.shape[-1]
+    h_out, w_out = u_out.shape[-2], u_out.shape[-1]
 
-    y_hi_c = y_hi_h[0, 0].contiguous()
-    ey_c = ey_in[0, 0].contiguous()
-    var_c = var_in[0, 0].contiguous()
-    u_c = uv_in_h[0, 0].contiguous()
-    v_c = uv_in_h[0, 1].contiguous()
-    u_out_t = torch.empty((h_out, w_out), device=y_hi.device, dtype=torch.float16)
-    v_out_t = torch.empty_like(u_out_t)
+    ey_in, var_in = _lowres_y_blackman(y_hi_4d, h_in, w_in)
+
+    # If the caller's buffers are fp16, the kernel writes straight in
+    # (zero-copy). Otherwise allocate a small fp16 scratch and cast-copy
+    # at the end — still cheaper than the old internal stack approach.
+    fp16_out = (u_out.dtype == torch.float16 and v_out.dtype == torch.float16)
+    if fp16_out:
+        u_dst = u_out.view(h_out, w_out)
+        v_dst = v_out.view(h_out, w_out)
+    else:
+        u_dst = torch.empty((h_out, w_out), device=u_out.device, dtype=torch.float16)
+        v_dst = torch.empty_like(u_dst)
 
     ext = _get_cuda_ext()
     ext.krig_launch(
-        y_hi_c, ey_c, var_c, u_c, v_c,
-        u_out_t, v_out_t,
+        y_hi_4d[0, 0].contiguous(),
+        ey_in[0, 0].contiguous(),
+        var_in[0, 0].contiguous(),
+        u_in_4d[0, 0].contiguous(),
+        v_in_4d[0, 0].contiguous(),
+        u_dst, v_dst,
         H_hi, W_hi,
         h_in, w_in, h_out, w_out,
         h_in / float(h_out), w_in / float(w_out),
         H_hi / float(h_out), W_hi / float(w_out),
     )
 
-    out = torch.stack([u_out_t, v_out_t], dim=0)[None]
-    return out.to(in_dtype)
-
+    if not fp16_out:
+        u_out.view(h_out, w_out).copy_(u_dst)
+        v_out.view(h_out, w_out).copy_(v_dst)
 
 
 def krig_bilateral_chroma(
     y_hi: torch.Tensor,
-    uv_in: torch.Tensor,
-    h_out: int,
-    w_out: int,
-) -> torch.Tensor:
-    """Upscale chroma `uv_in` (1, 2, h_in, w_in) → (1, 2, h_out, w_out)
-    guided by `y_hi` (1, 1, H_hi, W_hi). Values in [0, 1].
+    u_in: torch.Tensor,
+    v_in: torch.Tensor,
+    *,
+    u_out: torch.Tensor | None = None,
+    v_out: torch.Tensor | None = None,
+    h_out: int | None = None,
+    w_out: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Luma-guided chroma upsample (KrigBilateral). Returns
+    ``(u_out, v_out)`` — the actual tensors written to, whether they were
+    allocated internally or supplied by the caller.
 
-    Runs the two CUDA kernels defined above. The caller (``fsrcnnx_yuv``)
-    already guarantees the preconditions: cuDNN backend, integer YUV,
-    single-batch frame.
+    Inputs
+    ------
+    ``y_hi``
+        High-res luma guide, ``(1, 1, H_hi, W_hi)`` or ``(H_hi, W_hi)``.
+    ``u_in``, ``v_in``
+        Chroma planes at the lower input resolution,
+        ``(1, 1, h_in, w_in)`` or ``(h_in, w_in)``. Must share shape.
+
+    Output target — pass exactly **one** of:
+
+    1. ``u_out`` and ``v_out`` — pre-allocated CUDA tensors. Output shape is
+       inferred from ``u_out.shape[-2:]``. Zero-copy if both are fp16;
+       otherwise the kernel writes to a small fp16 scratch and cast-copies
+       at the end.
+    2. ``h_out`` and ``w_out`` as ints — function allocates output tensors
+       with dtype matching ``u_in`` and returns them.
+
+    Values are in [0, 1]. Caller is responsible for any subsequent clamp
+    (the kriging output can briefly overshoot in saturated regions, matching
+    the GLSL).
     """
-    if not (y_hi.is_cuda and uv_in.is_cuda):
+    if not (y_hi.is_cuda and u_in.is_cuda and v_in.is_cuda):
         raise RuntimeError(
             "krig_bilateral_chroma requires CUDA tensors; got "
-            f"y_hi.device={y_hi.device}, uv_in.device={uv_in.device}"
+            f"y_hi.device={y_hi.device}, u_in.device={u_in.device}, "
+            f"v_in.device={v_in.device}"
         )
-    if y_hi.shape[0] != 1:
+    if u_in.shape != v_in.shape:
         raise RuntimeError(
-            "krig_bilateral_chroma is single-batch (vapoursynth feeds one "
-            f"frame at a time); got y_hi.shape={tuple(y_hi.shape)}"
+            f"u_in / v_in must have identical shape; got {tuple(u_in.shape)} "
+            f"vs {tuple(v_in.shape)}"
         )
-    return _krig_chroma_cuda(y_hi, uv_in, h_out, w_out)
+
+    have_out = u_out is not None and v_out is not None
+    have_dims = h_out is not None and w_out is not None
+    if have_out == have_dims:    # both, or neither
+        raise RuntimeError(
+            "krig_bilateral_chroma: pass exactly one of (u_out, v_out) for "
+            "zero-copy mode OR (h_out, w_out) for internal allocation; got "
+            f"u_out={u_out is not None}, v_out={v_out is not None}, "
+            f"h_out={h_out}, w_out={w_out}"
+        )
+
+    if have_out:
+        if u_out.shape != v_out.shape:
+            raise RuntimeError(
+                f"u_out / v_out must have identical shape; got "
+                f"{tuple(u_out.shape)} vs {tuple(v_out.shape)}"
+            )
+        if not (u_out.is_cuda and v_out.is_cuda):
+            raise RuntimeError(
+                f"u_out / v_out must be CUDA tensors; got "
+                f"u_out.device={u_out.device}, v_out.device={v_out.device}"
+            )
+    else:
+        u_out = torch.empty(
+            (1, 1, h_out, w_out), device=u_in.device, dtype=u_in.dtype,
+        )
+        v_out = torch.empty_like(u_out)
+
+    _krig_chroma_cuda(y_hi, u_in, v_in, u_out, v_out)
+    return u_out, v_out
