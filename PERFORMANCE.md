@@ -206,6 +206,13 @@ zimg NEON keeps up here. Kernel-choice tradeoffs on other hardware:
   versus GPU `Bicubic` in either direction on the chained
   `rife_yuv` 60 fps test. Pick `Bicubic` only if the surrounding
   filter graph has measurably starved the CPU.
+- **High-end GPU + chroma quality matters.** If your GPU has frame
+  budget to spare (~1-2 ms slack at 4K 60 fps is plenty), switch
+  the default to `KrigBilateral` instead of Lanczos for visibly
+  cleaner chroma on saturated edges / text / animation. The CPU
+  parallelism advantage of Lanczos doesn't get you more than ~1 ms;
+  KrigBilateral's quality gain (12+ dB chroma PSNR over Bicubic on
+  the rtings test) is worth that 1 ms when you can afford it.
 
 ## Why vapoursynth-cuDNN over libplacebo-GLSL
 

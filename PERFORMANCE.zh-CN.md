@@ -183,6 +183,12 @@ n=30`）。首次调用延迟更高，跑任何新的 vapoursynth 滤镜图前�
   SR 并行得很干净；在链 `rife_yuv` 60 fps 输出的测试里，Bicubic
   和 Lanczos 之间任一方向的差都 <1 ms/帧。只有当周边 filter 图
   实测把 CPU 饿到时才挑 `Bicubic`。
+- **高端 GPU + 想要更好画质**：如果 GPU 还有 frame budget 富余
+  （4K 60 fps 上 ~1-2 ms 空间就够），把默认从 Lanczos 换成
+  `KrigBilateral`——饱和色彩边缘 / 文字 / 动画上 chroma 明显更
+  干净。Lanczos 那点 CPU/GPU 并行的优势顶多省 ~1 ms；
+  KrigBilateral 在 rtings 测试上的画质提升（chroma PSNR 比
+  Bicubic 高 12+ dB）值这 1 ms。
 
 ## 为什么 vapoursynth-cuDNN 优于 libplacebo-GLSL
 
