@@ -87,6 +87,25 @@ luma SR 在 GPU 上并行 —— 总 wall-time 是 `max(CPU_chroma, GPU_SR)`，
 CPU 让给其他 filter 的平面 I/O。具体每 variant 的数据 + warmup
 方法学见 [PERFORMANCE.zh-CN.md](./PERFORMANCE.zh-CN.md#chroma-kernel-对比gb10)。
 
+如果想要**最高画质的 chroma**（代价是略慢一点），传
+`chroma_kernel="KrigBilateral"`。这是把
+[`KrigBilateral.glsl`](https://gist.github.com/igv/a015fc885d5c22e6891820ad89555637)
+（Shiandow / igv 在 mpv 圈子的事实标准 luma-guided kriging chroma
+上采）移植到 CUDA 的版本。是所有可选 kernel 里最慢的（4K 4:2:0
+上 ~0.5 ms，相比 Bicubic 的 ~0.1 ms），也比直接在 mpv 里跑 Vulkan
+GLSL 原版慢约 1.8×——但**画质和 GLSL 视觉无法区分**。建议：任何
+当代独显，只要 frame budget 还有富余就值得用。每 kernel 细节见
+[PERFORMANCE.zh-CN.md](./PERFORMANCE.zh-CN.md#chroma-kernel-上采器)。
+
+CUDA kernel 在首次调用时通过 `nvcc` JIT 编译（~18 秒），编译产物
+缓存到 `~/.cache/torch_extensions/`，后续启动秒加载。如果想避免
+"第一次播放卡 18 秒"的体验，可以提前手动触发编译：
+
+    python -c "from fsrcnnx_cudnn.chroma_krig import precompile; precompile()"
+
+需要系统上有 `nvcc`（CUDA toolkit）和 `ninja`（`pip install ninja`）
+在 `$PATH` 上。
+
 ## 快速开始 — 把 release 装进 mpv
 
 如果不想自己 build 权重，直接下 release 压缩包扔进 mpv 配置

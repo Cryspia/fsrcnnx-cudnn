@@ -24,24 +24,148 @@ vapoursynth 目标 buffer 当成 torch CPU 张量的别名直接灌进去——
 buffer 首次触发（~2 ms —— 12 MB 输出帧内存的 page-in）。这是这台
 硬件上任何输出 4K 的 vsfunc 的物理下限。
 
-## chroma kernel 对比（GB10）
+## Chroma kernel 上采器
 
-重写之后单帧预算被 luma 路径主导，chroma kernel 选择基本盖在 luma
-下面看不太出来。跨 4 个 SR variant 的数据：
+`fsrcnnx_yuv(..., chroma_kernel=...)` 接受三类 chroma 上采，
+画质 / 性能权衡明显不同：
 
-| `chroma_kernel`         | 8 层 x2  | 16 层 x2 | 16 层 x3 | 16 层 x4 | 路径                                |
-|-------------------------|---------:|---------:|---------:|---------:|-------------------------------------|
-| `Bicubic` (GPU)         |  7.57 ms |  9.95 ms |  6.66 ms |  4.93 ms | PyTorch `F.interpolate`             |
-| **`Lanczos`** (CPU/zimg)| **8.17 ms** | **10.42 ms** | **6.92 ms** | **5.42 ms** | `core.resize.Lanczos` —— 默认 |
+- **`Lanczos`**（默认）以及其他 zimg kernel —— CPU 上采，走
+  `core.resize`。vapoursynth 的帧并行调度让 CPU resize 和 GPU
+  luma SR 同时跑，总 wall time 约等于 `max(luma_gpu, chroma_cpu)`，
+  不是相加。
+- **`Bicubic` / `Bilinear` / `Point`** —— GPU 上采，走
+  `F.interpolate`（cuDNN 后端）。留在 fused ModifyFrame callback
+  里，chroma 和 luma SR 共享同一条 GPU pipeline；拿不到 zimg 路径
+  的那种 CPU/GPU 并行红利。
+- **`KrigBilateral`** —— GPU 上采，手写 CUDA 移植了 Shiandow / igv
+  的 [`KrigBilateral.glsl`](https://gist.github.com/igv/a015fc885d5c22e6891820ad89555637)
+  mpv user shader：一个 luma-guided kriging 上采器，用 SR 后的
+  luma 引导 chroma 在高频颜色边缘的细节恢复。画质最高，最慢，
+  也留在 fused callback 里。
 
-vapoursynth 帧并行调度让 CPU chroma resize 跟 GPU luma SR 并行
-跑，wall ≈ `max(luma_gpu, chroma_cpu) + 少量管线开销`。每个
-variant 上 luma GPU 都是大头。两个 kernel 之间剩下 ~0.3-0.6 ms
-的差主要是慢路径里 `ShufflePlanes → 逐平面 resize → merge` 的
-vapoursynth 多 filter 调度开销，不是 kernel 本身计算差。
+### 端到端 SR 耗时
 
-数据是 3 次运行的平均（`warm=25, n=30`）。首次调用延迟更高，跑
-任何新的 vapoursynth 滤镜图前给 ≥ 20 帧 warmup 再读时间数据。
+1080p YUV420P10 → 4K YUV420P10，单次完整 `fsrcnnx_yuv` 调用，
+warmup 10 帧后取连续 30 帧中位数：
+
+| Variant       | `Lanczos`   | `Bicubic`   | `KrigBilateral`  |
+|---------------|------------:|------------:|-----------------:|
+| 8-layer x2    |   14.0 ms   |   13.1 ms   |        14.0 ms   |
+| 16-layer x2   |   15.6 ms   |   14.1 ms   |        16.0 ms   |
+| 16-layer x3   |   21.4 ms   |   20.9 ms   |        21.9 ms   |
+| 16-layer x4   |   28.6 ms   |   28.0 ms   |        30.0 ms   |
+
+`Lanczos` 和 `Bicubic` 之间 ~0.3-1 ms 的差距主要是 vapoursynth
+慢路径里 `ShufflePlanes → 逐平面 resize → merge` 的多 filter 调度
+开销，不是 kernel 本身。`KrigBilateral` 比简单 kernel 又多
+~1-2 ms：它的 luma-guided 算法 stage 1 要从 SR 后 luma 算
+`LOWRES_Y`，这一步 Bicubic / Bilinear 完全不做。
+
+### 单独 chroma 一步耗时
+
+只跑 chroma 上采，不含 FSRCNNX，fp16 内部计算：
+
+| 工作量                  | SR 后 luma   | chroma 输入 → 输出      | KrigBilateral | Bicubic  |
+|------------------------|-------------:|------------------------|--------------:|---------:|
+| 4K 输出, 4:2:0, FSRCNNX×2 |  2160×3840 | 540×960 → 1080×1920    |   0.51 ms     | 0.117 ms |
+| 4K 输出, 4:2:2, FSRCNNX×2 |  2160×3840 | 1080×960 → 2160×1920   |   0.93 ms     | 0.266 ms |
+| 4K 输出, 4:4:4, FSRCNNX×2 |  2160×3840 | 540×960 → 2160×3840    |   1.76 ms     | 0.553 ms |
+| 8K 输出, 4:2:0, FSRCNNX×4 |  4320×7680 | 540×960 → 2160×3840    |   2.07 ms     | 0.549 ms |
+
+留意最后两行：Bicubic 耗时相同 (0.55 ms)——`F.interpolate` 只摸
+chroma 那两个平面；KrigBilateral 耗时不同 (1.76 vs 2.07 ms)——它
+的 stage-1 从 SR 后 luma 取样，luma 越大越贵，即使 chroma 输入
+输出一样。KrigBilateral 在整张表上大致是 Bicubic 的 3.5-4.5 倍。
+
+### 画质
+
+`KrigBilateral` 是画质最高的——领先幅度很大，靠的就是 luma
+引导。在
+[rtings chroma-444 测试图](https://www.rtings.com/images/test-materials/2017/chroma-444.png)
+(1280×720，先降到 4:2:0、再用不同 kernel 上采回 4:4:4，转 RGB
+后和原图对比)：
+
+| Kernel                       | U PSNR    | V PSNR    |
+|------------------------------|----------:|----------:|
+| Bicubic                      | 18.6 dB   | 18.6 dB   |
+| **KrigBilateral (CUDA)**     | **30.1 dB** | **32.3 dB** |
+| KrigBilateral (mpv Vulkan)   | ~30 dB    | ~32 dB    |
+
+~12 dB 的提升在视觉上很显著——色彩边缘更锐利、文字和饱和色块
+边界没有 chroma 模糊。
+
+直接和 mpv 跑 GLSL 原版的输出对比（同一张图、同一份 chroma 输入，
+mpv `--vo=gpu --gpu-api=vulkan` + .glsl shader 渲染出来的 RGB）：
+**PSNR 49.85 dB / RGB 0-255 平均 |Δ| = 0.47 / 91.7% 像素 ±1 内
+精确匹配**。远超"视觉无损"的典型阈值 (~40-45 dB)。剩余残差来自
+fp16 舍入 + mpv 输出端的 dithering。
+
+### KrigBilateral vs Vulkan GLSL 原版
+
+单跑 chroma 这一步，同一台机器（GB10）：
+
+| 实现                                  | Stage 1+2 | Stage 3   | 总计    |
+|--------------------------------------|----------:|----------:|--------:|
+| mpv GLSL (Vulkan, libplacebo)         |  ~0.05 ms |   0.24 ms | 0.29 ms |
+| **本项目 (CUDA fp16)**                 |   0.16 ms |   0.34 ms | 0.51 ms |
+
+GLSL 的 kernel 比 CUDA 快 ~1.8×。差距主要来自**架构层面** ——
+GLSL 每像素访问走硬件纹理单元（自带 clamp-to-edge / 纹理缓存 /
+免费双线性），CUDA 这边走不到这么便宜的等价物。要在 vapoursynth
++ PyTorch tensor 这套帧模型上跨帧持久化 `cudaTextureObject_t` 也不
+干净，所以我们用 `__ldg` + 手动 clamp。
+
+**kernel 本身的差距已经很小**——0.22 ms，60 fps 预算的 ~1.3%。
+**反向操作的 overhead 反而很贵** —— 如果要把 GLSL kernel 塞进
+当前的 CUDA pipeline，得通过 `vs-placebo`：(a) 它要求 YUV420P16
+输入，链路里要多一次 10→16→10 转换；(b) shader 跑在独立的 Vulkan
+上下文里，跟我们的 PyTorch / cuDNN tensor 不共享 GPU 内存，每帧
+都要在 cuDNN luma SR 和 GLSL chroma stage 之间走 CPU 内存绕一圈。
+两种方案在 1080p YUV420P10 → 4K，8-layer x2 SR 端到端的开销：
+
+| Pipeline                                              | 总耗时       |
+|------------------------------------------------------|------------:|
+| **CUDA FSRCNNX + CUDA KrigBilateral（本项目）**        | **15.7 ms** |
+| CUDA FSRCNNX + GLSL KrigBilateral 通过 `vs-placebo`    |   23.1 ms   |
+
+换 GLSL 端到端要多付 **+7.4 ms / +47%**，尽管 GLSL kernel 自己
+快 0.22 ms —— 跨 API 来回的 overhead 把 kernel 优势完全吃掉。只要
+管线其他部分都在 CUDA 上，**留在 CUDA 才是更快的方案**。
+
+### 怎么选
+
+- **默认 `Lanczos`**：所有测过的硬件上都是推荐选项，包括 DGX Spark。
+  CPU/GPU 并行让它在任何 CPU 未饱和的场景上都占小便宜。warmup 之后
+  三个 GPU kernel（`Bicubic`/`Bilinear`/`Point`）都在 `Lanczos`
+  的 ~10% 范围内。
+- **`Bicubic`**：只有当 `fsrcnnx_yuv` 同时和其他 CPU-heavy filter
+  链在一起（高帧率下 RIFE、denoise 等），并且**实测**到 CPU 是
+  瓶颈时才用。GPU `F.interpolate` 把 chroma 搬走，让出 CPU 带宽给
+  其他 filter 的平面 I/O。
+- **`KrigBilateral`**：对 chroma 画质有要求的内容（动画、合成图形、
+  文字密集源、所有有饱和色彩边缘的内容）且 frame budget 还有
+  ~1-2 ms/帧 富余时用。4K 60 fps 上是预算的 ~6-12%，当代独显
+  （Ampere/Ada/Blackwell，本机用 Blackwell 实测）都吃得下。
+
+### 首次 JIT 编译（仅 `KrigBilateral`）
+
+KrigBilateral CUDA kernel 在首次调用时通过 `nvcc` +
+`torch.utils.cpp_extension.load_inline` 编译，读取
+`src/fsrcnnx_cudnn/csrc/chroma_krig.cu`。GB10 上 ~18 秒；产物
+缓存到 `~/.cache/torch_extensions/py<X>_cu<Y>/fsrcnnx_krig_cuda/`，
+之后每次调用都从缓存秒加载（<0.1 秒）。
+
+要从 shell 提前编译（比如做成 post-install hook 或者用户开 mpv 前
+触发），命令是：
+
+    python -c "from fsrcnnx_cudnn.chroma_krig import precompile; precompile()"
+
+需要系统上有 `nvcc`（任何匹配你 PyTorch 的 CUDA toolkit）和
+`ninja`（`pip install ninja`）在 `$PATH` 上。
+
+本节所有数据是 3 次运行的平均（`warm=25, n=30`，e2e 表 `warm=10,
+n=30`）。首次调用延迟更高，跑任何新的 vapoursynth 滤镜图前给
+≥ 20 帧 warmup 再读时间数据。
 
 ## 硬件背景
 

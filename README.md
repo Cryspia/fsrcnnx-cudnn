@@ -100,6 +100,28 @@ CPU bandwidth being the bottleneck — routing chroma through GPU
 [PERFORMANCE.md](./PERFORMANCE.md#chroma-kernel-comparison-gb10) for
 per-variant numbers and the warmup methodology.
 
+For the highest-quality chroma — at the cost of a bit of speed —
+pass `chroma_kernel="KrigBilateral"`. This routes chroma through a
+CUDA port of [`KrigBilateral.glsl`](https://gist.github.com/igv/a015fc885d5c22e6891820ad89555637)
+(Shiandow / igv's luma-guided kriging upscaler, the de-facto chroma
+shader in the mpv community). It's the slowest of the available
+options (~0.5 ms at 4K 4:2:0 vs ~0.1 ms for Bicubic) and ~1.8×
+slower than running the original Vulkan GLSL inside mpv — but
+visually identical to it. Recommended on any contemporary discrete
+GPU with headroom in its frame budget. See
+[PERFORMANCE.md](./PERFORMANCE.md#chroma-kernels) for the per-kernel
+breakdown.
+
+The CUDA kernel JIT-compiles via `nvcc` on first use (~18 s) and
+caches the resulting `.so` under `~/.cache/torch_extensions/`.
+Subsequent runs load it instantly. If first-playback stall is a
+problem, trigger the compile ahead of time:
+
+    python -c "from fsrcnnx_cudnn.chroma_krig import precompile; precompile()"
+
+Requires `nvcc` (CUDA toolkit) and `ninja` (`pip install ninja`) on
+`$PATH`.
+
 ## Quickstart — installing a release into mpv
 
 If you don't want to build the weights yourself, grab the
@@ -225,8 +247,13 @@ python tools/benchmark_all.py
 pip install \
     torch 'cuda-version>=12' \
     nvidia-cudnn-frontend 'nvidia-cudnn-cu13>=9.19' \
-    numpy pillow vapoursynth
+    numpy pillow vapoursynth ninja
 ```
+
+`ninja` is used by ``torch.utils.cpp_extension.load_inline`` to compile
+the KrigBilateral CUDA kernels on first call (~10–20 s one-time cost,
+cached under ``~/.cache/torch_extensions`` afterwards). Drop it if you
+don't plan to use ``chroma_kernel='KrigBilateral'``.
 
 For weight extraction (only when not using a release `.npz`) and
 the libplacebo ground-truth validator:

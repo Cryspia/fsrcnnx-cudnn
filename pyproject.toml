@@ -27,3 +27,9 @@ packages = [
     "fsrcnnx_cudnn.legacy",
 ]
 package-dir = { "fsrcnnx_cudnn" = "src/fsrcnnx_cudnn" }
+
+# Ship the KrigBilateral .cu source inside the package — chroma_krig.py
+# loads it via importlib.resources at first use and JIT-compiles through
+# torch.utils.cpp_extension.load_inline.
+[tool.setuptools.package-data]
+fsrcnnx_cudnn = ["csrc/*.cu"]

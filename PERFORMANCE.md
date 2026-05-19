@@ -28,28 +28,165 @@ The remaining ~5 ms / 4K frame is split between the cuDNN engine
 paging in 12 MB of fresh output frame memory). This is the floor
 for any vsfunc producing 4K output on this hardware.
 
-## Chroma kernel comparison (GB10)
+## Chroma kernels
 
-After the rewrite, per-frame wall time is dominated by the luma
-path; the chroma kernel barely shows through. Across all 4 SR
-variants:
+`fsrcnnx_yuv(..., chroma_kernel=...)` accepts three classes of chroma
+upscaler, with substantially different cost/quality tradeoffs:
 
-| `chroma_kernel`         | 8-layer x2 | 16-layer x2 | 16-layer x3 | 16-layer x4 | Path                            |
-|-------------------------|-----------:|------------:|------------:|------------:|---------------------------------|
-| `Bicubic` (GPU)         |  7.57 ms   |  9.95 ms    |  6.66 ms    |  4.93 ms    | PyTorch `F.interpolate`         |
-| **`Lanczos`** (CPU/zimg)|  **8.17 ms** |  **10.42 ms** |  **6.92 ms** |  **5.42 ms** | `core.resize.Lanczos` — default |
+- **`Lanczos`** (default) and other zimg kernels — CPU upscale via
+  `core.resize`. Vapoursynth's frame-parallel scheduler overlaps the
+  CPU resize with the GPU luma SR, so wall time is approximately
+  `max(luma_gpu, chroma_cpu)` rather than their sum.
+- **`Bicubic` / `Bilinear` / `Point`** — GPU upscale via
+  `F.interpolate` (cuDNN-backed). Stays inside the fused ModifyFrame
+  callback so chroma work shares the GPU pipeline with the luma SR;
+  doesn't get the CPU/GPU parallelism the zimg path enjoys.
+- **`KrigBilateral`** — GPU upscale via a hand-written CUDA port of
+  Shiandow/igv's [`KrigBilateral.glsl`](https://gist.github.com/igv/a015fc885d5c22e6891820ad89555637)
+  mpv user shader: a luma-guided kriging upscaler that reads the
+  post-SR luma to recover chroma detail at high-frequency color
+  edges. Highest quality, slowest, also stays in the fused callback.
 
-Vapoursynth's frame-parallel scheduler runs CPU chroma resize
-concurrently with GPU luma SR, so wall time is approximately
-`max(luma_gpu, chroma_cpu) + small pipeline overhead`. Luma GPU
-dominates on every variant. The ~0.3-0.6 ms residual gap between
-the two kernels is mostly vapoursynth multi-filter scheduling
-overhead in the slow path's `ShufflePlanes → resize each plane →
-merge` topology, not the kernel compute itself.
+### End-to-end SR throughput
 
-Numbers are 3-run averages with `warm=25, n=30` per measurement.
-First-call latency is higher; allow ≥ 20 frames of warmup before
-trusting the timing of any new vapoursynth filter graph.
+1080p YUV420P10 → 4K YUV420P10, single full `fsrcnnx_yuv` call,
+median of 30 timed frames after 10 warmup:
+
+| Variant       | `Lanczos` | `Bicubic` | `KrigBilateral` |
+|---------------|----------:|----------:|----------------:|
+| 8-layer x2    |  14.0 ms  |  13.1 ms  |        14.0 ms  |
+| 16-layer x2   |  15.6 ms  |  14.1 ms  |        16.0 ms  |
+| 16-layer x3   |  21.4 ms  |  20.9 ms  |        21.9 ms  |
+| 16-layer x4   |  28.6 ms  |  28.0 ms  |        30.0 ms  |
+
+The ~0.3-1 ms gap between `Lanczos` and `Bicubic` is mostly
+vapoursynth multi-filter scheduling in the slow path's
+`ShufflePlanes → resize each plane → merge` topology, not kernel
+compute itself. `KrigBilateral` adds another ~1-2 ms vs the simpler
+kernels: its luma-guided algorithm requires a stage-1 `LOWRES_Y`
+pass over the post-SR luma that Bicubic and Bilinear skip
+entirely.
+
+### Single chroma op throughput
+
+Just the chroma upscale, no FSRCNNX in the loop, fp16 internal:
+
+| Workload                | post-SR luma | chroma in → out         | KrigBilateral | Bicubic  |
+|-------------------------|-------------:|-------------------------|--------------:|---------:|
+| 4K out, 4:2:0, FSRCNNX×2|    2160×3840 | 540×960 → 1080×1920     |  0.51 ms      | 0.117 ms |
+| 4K out, 4:2:2, FSRCNNX×2|    2160×3840 | 1080×960 → 2160×1920    |  0.93 ms      | 0.266 ms |
+| 4K out, 4:4:4, FSRCNNX×2|    2160×3840 | 540×960 → 2160×3840     |  1.76 ms      | 0.553 ms |
+| 8K out, 4:2:0, FSRCNNX×4|    4320×7680 | 540×960 → 2160×3840     |  2.07 ms      | 0.549 ms |
+
+Note the last two rows: Bicubic costs the same (0.55 ms) because
+`F.interpolate` only touches the chroma planes, while KrigBilateral
+diverges (1.76 vs 2.07 ms) because its stage-1 reads from the
+post-SR luma — a bigger luma plane raises its cost even when chroma
+I/O is identical. KrigBilateral is roughly 3.5-4.5× Bicubic across
+the table.
+
+### Output quality
+
+`KrigBilateral` is the highest-quality option by a wide margin
+because of the luma guidance. Numbers on the
+[rtings chroma-444 test pattern](https://www.rtings.com/images/test-materials/2017/chroma-444.png)
+(1280×720, downsampled to 4:2:0, upscaled back to 4:4:4 with each
+kernel, converted to RGB and compared against the original):
+
+| Kernel                      | U PSNR    | V PSNR    |
+|-----------------------------|----------:|----------:|
+| Bicubic                     | 18.6 dB   | 18.6 dB   |
+| **KrigBilateral (CUDA)**    | **30.1 dB** | **32.3 dB** |
+| KrigBilateral (mpv Vulkan)  | ~30 dB    | ~32 dB    |
+
+The ~12 dB improvement over the simpler kernels is visually
+substantial — sharper color edges, no chroma blur on text and
+saturated boundaries.
+
+Visual comparison against the mpv GLSL original (`--vo=gpu
+--gpu-api=vulkan` rendering the same `.glsl` file, same source
+chroma): **PSNR 49.85 dB / mean |Δ| = 0.47 in RGB 0-255 / 91.7% of
+pixels exact-match within ±1**. Well above the typical
+"visually lossless" threshold (~40-45 dB); the residual is fp16
+rounding plus mpv's output dithering.
+
+### KrigBilateral vs the Vulkan GLSL original
+
+Single chroma op, same machine (GB10):
+
+| Implementation               | Stage 1+2 | Stage 3 | Total    |
+|------------------------------|----------:|--------:|---------:|
+| mpv GLSL (Vulkan, libplacebo)|   ~0.05 ms|  0.24 ms|  0.29 ms |
+| **This package (CUDA fp16)** |    0.16 ms|  0.34 ms|  0.51 ms |
+
+GLSL is ~1.8× the kernel speed of our CUDA implementation — mostly
+because GLSL's per-pixel access goes through hardware texture units
+(clamp-to-edge addressing + texture cache + free bilinear) that the
+CUDA compute path doesn't reach as cheaply. Persistent
+`cudaTextureObject_t` setup with per-frame torch-tensor backing
+isn't a clean fit for the vapoursynth frame model, so we stay with
+`__ldg` + manual clamp.
+
+The kernel-level gap is small in absolute terms — 0.22 ms,
+~1.3% of a 60 fps frame budget. Going the other direction —
+*running the GLSL inside this CUDA pipeline via* `vs-placebo` —
+turns out to cost much more than the kernel save: (a) `vs-placebo`
+requires YUV420P16, forcing a 10→16→10 conversion round-trip in
+the chain, and (b) the shader runs in an independent Vulkan
+context with no shared GPU memory with our PyTorch/cuDNN tensors,
+so frames have to round-trip CPU memory between the cuDNN luma
+SR and the GLSL chroma stage. End-to-end SR with the two
+arrangements (1080p YUV420P10 → 4K, 8-layer x2):
+
+| Pipeline                                              | Total       |
+|------------------------------------------------------|------------:|
+| **CUDA FSRCNNX + CUDA KrigBilateral (this project)** | **15.7 ms** |
+| CUDA FSRCNNX + GLSL KrigBilateral via `vs-placebo`   |   23.1 ms   |
+
+The GLSL detour costs **+7.4 ms / +47%** end-to-end despite the
+shader itself being 0.22 ms faster. The cross-API round-trip
+dominates. CUDA wins as long as the rest of the pipeline is
+also CUDA.
+
+### When to pick which
+
+- **Default `Lanczos`**: every system we've benchmarked, including
+  DGX Spark. The CPU/GPU parallelism gives it a small edge on any
+  setup where the CPU isn't already contended. After warmup all
+  three GPU kernels (`Bicubic`/`Bilinear`/`Point`) land within ~10%
+  of `Lanczos`.
+- **`Bicubic`**: when `fsrcnnx_yuv` is chained with other
+  CPU-heavy filters at high frame rate and you've *measured* CPU
+  saturation. Routing chroma through GPU frees CPU bandwidth for
+  the other filters' plane I/O.
+- **`KrigBilateral`**: content where chroma quality matters
+  (anime, synthetic graphics, text-heavy sources, anything with
+  saturated color edges) AND you have ~1-2 ms/frame of slack in
+  the frame budget. At 4K 60 fps that's ~6-12% of the budget on
+  contemporary hardware — easy to afford on modern discrete GPUs
+  (Ampere/Ada/Blackwell tested via Blackwell here).
+
+### First-run JIT compile (`KrigBilateral` only)
+
+The KrigBilateral CUDA kernel JIT-compiles via `nvcc` +
+`torch.utils.cpp_extension.load_inline` on first call, reading
+`src/fsrcnnx_cudnn/csrc/chroma_krig.cu`. Compile takes ~18 s on
+GB10; the resulting `.so` is cached under
+`~/.cache/torch_extensions/py<X>_cu<Y>/fsrcnnx_krig_cuda/` and
+every subsequent invocation reuses it in <0.1 s.
+
+To pre-compile from a shell — e.g. as a post-install hook or
+before the user opens mpv:
+
+    python -c "from fsrcnnx_cudnn.chroma_krig import precompile; precompile()"
+
+Requires `nvcc` (any CUDA toolkit matching your PyTorch build)
+and `ninja` (`pip install ninja`) on `$PATH`.
+
+Numbers throughout this section are 3-run averages with
+`warm=25, n=30` per measurement (`warm=10, n=30` for the e2e
+table). First-call latency is higher; allow ≥ 20 frames of warmup
+before trusting the timing of any new vapoursynth filter graph.
 
 ## Hardware sketch
 

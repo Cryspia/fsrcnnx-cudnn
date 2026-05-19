@@ -37,6 +37,8 @@ import torch.nn.functional as F
 import torch_tensorrt  # noqa: F401
 import vapoursynth as vs
 
+from .chroma_krig import krig_bilateral_chroma
+
 
 _ENGINE_SHAPE_RE = re.compile(r"_(?P<w>\d+)x(?P<h>\d+)_")
 
@@ -130,10 +132,19 @@ def _write_plane_gpu(
         return
 
     max_val = _max_for_format(fmt)
-    if fmt.bits_per_sample <= 12:
+    if arr.itemsize == 1:
+        # 8-bit YUV (or sub-byte that pillow/zimg widened to uint8):
+        # the destination plane is uint8. PyTorch supports uint8 GPU→CPU
+        # copy_ directly, so we don't need the int16 reinterpret trick
+        # (which would halve the plane width).
+        q = (tensor * max_val + 0.5).clamp_(0, max_val).to(torch.uint8)
+        dst_t = torch.from_numpy(arr)
+        dst_t.copy_(q)
+    elif fmt.bits_per_sample <= 12:
         # int16 trick: max representable = 32767, plenty of headroom for
-        # 8/10/12-bit YUV (max 4095). Reinterpret the uint16 destination
-        # buffer as int16 — same bit layout in [0, 32767].
+        # 10/12-bit YUV (max 4095). Reinterpret the uint16 destination
+        # buffer as int16 — same bit layout in [0, 32767]. Same byte
+        # count per element so the shape is preserved.
         q = (tensor * max_val + 0.5).clamp_(0, max_val).to(torch.int16)
         dst_t = torch.from_numpy(arr.view(np.int16))
         dst_t.copy_(q)
@@ -378,6 +389,12 @@ def fsrcnnx_yuv_auto(
 
 
 _GPU_CHROMA_MODES = {"Bilinear": "bilinear", "Bicubic": "bicubic", "Point": "nearest"}
+_KRIG_KERNEL = "KrigBilateral"
+# Chroma kernels that require the all-GPU fused path (cuDNN backend +
+# integer YUV). Includes the F.interpolate fast modes and the kriging
+# upscaler. Used to gate `output_subsampling` overrides and to choose
+# the per-frame callback branch.
+_GPU_CHROMA_KERNELS = frozenset(_GPU_CHROMA_MODES) | {_KRIG_KERNEL}
 
 
 def fsrcnnx_yuv(
@@ -400,7 +417,12 @@ def fsrcnnx_yuv(
     ``chroma_kernel``: default ``Lanczos`` (zimg CPU). Pass
     ``Bicubic`` / ``Bilinear`` / ``Point`` to route chroma through
     GPU ``F.interpolate`` when the CPU is contended by other
-    filters. See PERFORMANCE.md for the measurement breakdown.
+    filters. Pass ``KrigBilateral`` for the high-quality luma-guided
+    kriging upscaler (PyTorch port of igv's ``KrigBilateral.glsl``).
+    See PERFORMANCE.md for the measurement breakdown. The
+    ``KrigBilateral`` and ``Bicubic`` / ``Bilinear`` / ``Point``
+    modes all require the all-GPU fused path: cuDNN backend (no
+    ``engine_path``) and integer YUV with ≤12 bits per sample.
 
     `target_width` / `target_height` / `min_ratio` reproduce the
     shader's `//!WHEN OUTPUT/LUMA > min_ratio` gate. See
@@ -422,14 +444,35 @@ def fsrcnnx_yuv(
         return clip
     if clip.format.num_planes != 3:
         raise vs.Error(f"fsrcnnx_yuv: expected 3 planes, got {clip.format.num_planes}")
-    if output_subsampling is not None and chroma_kernel not in _GPU_CHROMA_MODES:
+    if output_subsampling is not None and chroma_kernel not in _GPU_CHROMA_KERNELS:
         raise vs.Error(
             "fsrcnnx_yuv: output_subsampling override requires a GPU "
-            "chroma kernel (Bicubic / Bilinear / Point); got "
-            f"{chroma_kernel!r}. The split path resizes chroma via "
+            "chroma kernel (Bicubic / Bilinear / Point / KrigBilateral); "
+            f"got {chroma_kernel!r}. The split path resizes chroma via "
             "vapoursynth zimg and would need a separate resampler to "
             "fold the subsampling change in."
         )
+    if chroma_kernel == _KRIG_KERNEL:
+        # KrigBilateral is luma-guided and lives entirely in the fused
+        # GPU callback (it needs SR'd luma as the guide signal). The
+        # split path can't supply that, and zimg has no equivalent, so
+        # we hard-require the fused path's preconditions here rather
+        # than silently downgrading.
+        if engine_path is not None:
+            raise vs.Error(
+                "fsrcnnx_yuv: chroma_kernel='KrigBilateral' requires the "
+                "cuDNN backend (drop `engine_path`)."
+            )
+        if clip.format.sample_type != vs.INTEGER:
+            raise vs.Error(
+                "fsrcnnx_yuv: chroma_kernel='KrigBilateral' requires an "
+                "integer YUV input."
+            )
+        if clip.format.bits_per_sample > 12:
+            raise vs.Error(
+                "fsrcnnx_yuv: chroma_kernel='KrigBilateral' supports "
+                "≤12 bits per sample (8/10/12-bit YUV)."
+            )
 
     core = vs.core
     dev = torch.device(device)
@@ -445,9 +488,10 @@ def fsrcnnx_yuv(
     # latency; pick this path when CPU is contended or when the
     # caller specifically wants a single-stream GPU pipeline.
     fast_kernel = _GPU_CHROMA_MODES.get(chroma_kernel)
+    use_krig = chroma_kernel == _KRIG_KERNEL
     can_fast = (
         use_cudnn
-        and fast_kernel is not None
+        and (fast_kernel is not None or use_krig)
         and clip.format.bits_per_sample <= 12
         and clip.format.sample_type == vs.INTEGER
     )
@@ -504,11 +548,23 @@ def fsrcnnx_yuv(
 
             y_sr = runner.forward(y_norm).clamp_(0.0, 1.0)
 
-            interp_kw = dict(size=(chroma_h_out, chroma_w_out), mode=fast_kernel)
-            if fast_kernel != "nearest":
-                interp_kw["align_corners"] = False
-            u_up = F.interpolate(u_norm, **interp_kw).clamp_(0.0, 1.0)
-            v_up = F.interpolate(v_norm, **interp_kw).clamp_(0.0, 1.0)
+            if use_krig:
+                # KrigBilateral's CUDA kernel is fp16-native; pass the
+                # post-SR luma (already fp16 from the cuDNN runner) and
+                # cast chroma down from fp32 once. Output is fp16 too —
+                # _write_plane_gpu handles either dtype on quantize.
+                y_sr_h = y_sr.to(torch.float16) if y_sr.dtype != torch.float16 else y_sr
+                uv_in = torch.cat([u_norm, v_norm], dim=1).to(torch.float16)
+                uv_up = krig_bilateral_chroma(y_sr_h, uv_in, chroma_h_out, chroma_w_out)
+                uv_up.clamp_(0.0, 1.0)
+                u_up = uv_up[:, 0:1]
+                v_up = uv_up[:, 1:2]
+            else:
+                interp_kw = dict(size=(chroma_h_out, chroma_w_out), mode=fast_kernel)
+                if fast_kernel != "nearest":
+                    interp_kw["align_corners"] = False
+                u_up = F.interpolate(u_norm, **interp_kw).clamp_(0.0, 1.0)
+                v_up = F.interpolate(v_norm, **interp_kw).clamp_(0.0, 1.0)
 
             _write_plane_gpu(y_sr.squeeze(0).squeeze(0), dst, 0)
             _write_plane_gpu(u_up.squeeze(0).squeeze(0), dst, 1)
