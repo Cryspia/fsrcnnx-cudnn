@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
@@ -151,8 +152,9 @@ void lowres_y_launch(
     auto ey_out_h  = reinterpret_cast<__half*>(ey_out.data_ptr<at::Half>());
     auto var_out_h = reinterpret_cast<__half*>(var_out.data_ptr<at::Half>());
 
+    auto stream = at::cuda::getCurrentCUDAStream();
     if (smem_bytes <= 48 * 1024) {
-        lowres_y_kernel_smem<<<grid, block, smem_bytes>>>(
+        lowres_y_kernel_smem<<<grid, block, smem_bytes, stream>>>(
             y_hi_h, w_h.data_ptr<float>(), w_w.data_ptr<float>(),
             ey_out_h, var_out_h,
             (int)H_hi, (int)W_hi, (int)h_out, (int)w_out,
@@ -160,7 +162,7 @@ void lowres_y_launch(
             (int)stride_h, (int)stride_w,
             tile_h, tile_w);
     } else {
-        lowres_y_kernel<<<grid, block>>>(
+        lowres_y_kernel<<<grid, block, 0, stream>>>(
             y_hi_h, w_h.data_ptr<float>(), w_w.data_ptr<float>(),
             ey_out_h, var_out_h,
             (int)H_hi, (int)W_hi, (int)h_out, (int)w_out,
@@ -395,7 +397,8 @@ void krig_launch(
     const dim3 block(16, 16);
     const dim3 grid((unsigned)((w_out + block.x - 1) / block.x),
                     (unsigned)((h_out + block.y - 1) / block.y));
-    krig_kernel<<<grid, block>>>(
+    auto stream = at::cuda::getCurrentCUDAStream();
+    krig_kernel<<<grid, block, 0, stream>>>(
         reinterpret_cast<const __half*>(y_hi.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(ey.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(var.data_ptr<at::Half>()),
