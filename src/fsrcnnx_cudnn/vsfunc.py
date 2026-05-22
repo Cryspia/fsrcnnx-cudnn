@@ -535,6 +535,20 @@ def fsrcnnx_yuv(
                 length=clip.num_frames, keep=True,
             )
         max_val = float((1 << clip.format.bits_per_sample) - 1)
+        # ColorRange-aware normalisation for krig's luma guide. limited
+        # (TV) Y in [16..235] · 2^(bps-8), full (PC) Y in [0..2^bps-1].
+        # The bilateral similarity threshold inside krig is calibrated
+        # for guides in [0, 1]; if we feed it raw-scaled limited Y
+        # (which only covers ~85% of [0, 1]) the threshold is effectively
+        # wider relative to the data range. Range-normalising stretches
+        # limited Y to [0, 1] so similar-luma weighting matches full.
+        _bps = clip.format.bits_per_sample
+        _LIMITED_Y_LO_8  = 16
+        _LIMITED_Y_HI_8  = 235
+        _y_offset_lim = float(_LIMITED_Y_LO_8 << (_bps - 8))
+        _y_scale_lim  = float((_LIMITED_Y_HI_8 - _LIMITED_Y_LO_8) << (_bps - 8))
+        _y_offset_norm_lim = _y_offset_lim / max_val
+        _y_scale_norm_lim  = _y_scale_lim  / max_val
 
         @torch.inference_mode()
         def _fused(n: int, f: list[vs.VideoFrame]) -> vs.VideoFrame:
@@ -561,11 +575,24 @@ def fsrcnnx_yuv(
                 # straight into them (zero-copy mode, no internal
                 # torch.stack). y_sr is already fp16 from the cuDNN
                 # runner; u_norm/v_norm get cast inside the wrapper.
+                # Range-normalise the luma guide per source's
+                # _ColorRange so similarity weighting matches full vs.
+                # limited input. Missing prop ⇒ limited (BT.709 default).
+                # Math stays in fp16 — both constants are exactly
+                # representable up to the precision the guide needs, so
+                # the extra fp32 round-trip would be pure overhead.
+                cr = int(src.props.get("_ColorRange", 1))
+                if cr == 0:  # full
+                    y_sr_guide = y_sr
+                else:        # limited (default)
+                    y_sr_guide = (
+                        (y_sr - _y_offset_norm_lim) / _y_scale_norm_lim
+                    ).clamp_(0.0, 1.0)
                 u_up = torch.empty((1, 1, chroma_h_out, chroma_w_out),
                                     device=dev, dtype=torch.float16)
                 v_up = torch.empty_like(u_up)
                 krig_bilateral_chroma(
-                    y_sr, u_norm, v_norm, u_out=u_up, v_out=v_up,
+                    y_sr_guide, u_norm, v_norm, u_out=u_up, v_out=v_up,
                 )
                 u_up.clamp_(0.0, 1.0)
                 v_up.clamp_(0.0, 1.0)

@@ -126,6 +126,41 @@ class FSRCNNXcuDNNRunner:
         self.W = W
         self._build_weights(weights_npz)
         self._build_buffers()
+        # forward() uses shared internal buffers (_buf_feat / _buf_map /
+        # _buf_out etc.) — concurrent calls (vapoursynth ModifyFrame with
+        # CF>1) race on these. The fused vsfunc path's surrounding krig
+        # + write_plane work happens to serialize enough that the race
+        # window is unobservable, but the split / wrap_cudnn path
+        # invokes forward back-to-back from worker threads with nothing
+        # between them and the bottom ~13% of the 4K output gets
+        # corrupted on roughly every other frame. Serialize at the
+        # runner level so any caller — fused, split, dispatcher prewarm
+        # — sees consistent output.
+        self._forward_lock = Lock()
+        # Thread-safety design: cudnn.pygraph.execute writes shared
+        # internal `_buf_feat / _buf_map / _buf_sp` tensors in place,
+        # and concurrent ModifyFrame callers (vapoursynth CF>1) race
+        # on these. We serialise three layers:
+        #   1) CPU lock around the whole forward.
+        #   2) Private CUDA stream that ALL forward() calls funnel
+        #      through, so cuDNN graph executes + torch pixel_shuffle +
+        #      clone happen on the same stream → stream-internal
+        #      ordering naturally serialises shared-buffer access
+        #      across callers.
+        #   3) cuDNN handle bound to that private stream (via
+        #      set_stream); without this, cudnn.pygraph.execute uses an
+        #      internal default stream that isn't ordered against our
+        #      private one, defeating layer 2 on the cuDNN side.
+        # The bug this prevents: bottom ~13% of the upscaled Y output
+        # gets corrupted on roughly every (CF)th frame when forward()
+        # is invoked concurrently from multiple threads, because the
+        # next caller's _g_sp.execute can overwrite _buf_sp on the GPU
+        # while the previous caller's pixel_shuffle + clone is still
+        # reading it.
+        self._cudnn_handle = self.cudnn.create_handle()
+        self._forward_stream = torch.cuda.Stream(device=self.device)
+        self.cudnn.set_stream(
+            self._cudnn_handle, self._forward_stream.cuda_stream)
         self._build_graphs()
 
     # ------------------------------------------------------------------
@@ -258,7 +293,7 @@ class FSRCNNXcuDNNRunner:
     def _make_graph_conv_bias(self, C_IN, C_OUT, K, H, W):
         c = self.cudnn
         g = c.pygraph(io_data_type=c.data_type.HALF, intermediate_data_type=c.data_type.HALF,
-                       compute_data_type=c.data_type.FLOAT, handle=c.create_handle())
+                       compute_data_type=c.data_type.FLOAT, handle=self._cudnn_handle)
         def t(name, shape):
             return g.tensor(name=name, dim=list(shape), stride=_nhwc_stride(*shape), data_type=c.data_type.HALF)
         x = t("x", (1, C_IN, H, W)); Wt = t("W", (C_OUT, C_IN, K, K)); bt = t("b", (1, C_OUT, 1, 1))
@@ -274,7 +309,7 @@ class FSRCNNXcuDNNRunner:
     def _make_graph_conv_bias_prelu(self, C_IN, C_OUT, K, H, W):
         c = self.cudnn
         g = c.pygraph(io_data_type=c.data_type.HALF, intermediate_data_type=c.data_type.HALF,
-                       compute_data_type=c.data_type.FLOAT, handle=c.create_handle())
+                       compute_data_type=c.data_type.FLOAT, handle=self._cudnn_handle)
         def t(name, shape):
             return g.tensor(name=name, dim=list(shape), stride=_nhwc_stride(*shape), data_type=c.data_type.HALF)
         x = t("x", (1, C_IN, H, W)); Wt = t("W", (C_OUT, C_IN, K, K))
@@ -296,7 +331,7 @@ class FSRCNNXcuDNNRunner:
         c = self.cudnn
         H_OUT, W_OUT = H - K + 1, W - K + 1
         g = c.pygraph(io_data_type=c.data_type.HALF, intermediate_data_type=c.data_type.HALF,
-                       compute_data_type=c.data_type.FLOAT, handle=c.create_handle())
+                       compute_data_type=c.data_type.FLOAT, handle=self._cudnn_handle)
         def t(name, shape):
             return g.tensor(name=name, dim=list(shape), stride=_nhwc_stride(*shape), data_type=c.data_type.HALF)
         x = t("x", (1, C_IN, H, W)); Wt = t("W", (C_OUT, C_IN, K, K))
@@ -323,7 +358,7 @@ class FSRCNNXcuDNNRunner:
         graph."""
         c = self.cudnn
         g = c.pygraph(io_data_type=c.data_type.HALF, intermediate_data_type=c.data_type.HALF,
-                       compute_data_type=c.data_type.FLOAT, handle=c.create_handle())
+                       compute_data_type=c.data_type.FLOAT, handle=self._cudnn_handle)
         def t(name, shape):
             return g.tensor(name=name, dim=list(shape), stride=_nhwc_stride(*shape), data_type=c.data_type.HALF)
         x = t("x", (1, C, H, W))
@@ -387,7 +422,13 @@ class FSRCNNXcuDNNRunner:
     def forward(self, luma: torch.Tensor) -> torch.Tensor:
         """Run the chain. `luma` must be a (1, 1, H, W) fp16 tensor on
         `self.device`, channels-last (or contiguous — we re-clone if
-        not). Returns (1, 1, 2H, 2W) channels-last fp16."""
+        not). Returns (1, 1, 2H, 2W) channels-last fp16.
+
+        Serialised via `self._forward_lock` — concurrent calls would
+        race on shared internal buffers (_buf_feat / _buf_map / _buf_sp
+        / _buf_out). See the lock-init comment for the corruption
+        symptom this prevents.
+        """
         if luma.shape != (1, 1, self.H, self.W):
             raise ValueError(
                 f"FSRCNNXcuDNNRunner expects shape (1, 1, {self.H}, {self.W}), got {tuple(luma.shape)}"
@@ -395,14 +436,29 @@ class FSRCNNXcuDNNRunner:
         if luma.dtype != torch.float16:
             luma = luma.half()
 
+        with self._forward_lock:
+            caller_stream = torch.cuda.current_stream(self.device)
+            # Caller may have just queued writes to `luma` on its own
+            # stream — make our private stream wait for that before we
+            # start reading.
+            self._forward_stream.wait_stream(caller_stream)
+            with torch.cuda.stream(self._forward_stream):
+                out = self._forward_locked(luma)
+            # Make the caller's stream wait for our clone to complete
+            # before downstream ops read `out`.
+            caller_stream.wait_stream(self._forward_stream)
+            return out
+
+    def _forward_locked(self, luma: torch.Tensor) -> torch.Tensor:
         # Pre-pad with replicate.
         x = _cl(F.pad(luma, (_INPUT_PAD,) * 4, mode="replicate"))
 
+        h = self._cudnn_handle  # set_stream'd to torch current stream
         # Graph 1: feature
         self._g_feat.execute(
             {self._h_feat["x"]: x, self._h_feat["W"]: self._Wf, self._h_feat["b"]: self._bf,
              self._h_feat["out"]: self._buf_feat},
-            self._ws_feat,
+            self._ws_feat, handle=h,
         )
 
         # Graphs 2-5: mapping stages
@@ -416,7 +472,7 @@ class FSRCNNXcuDNNRunner:
             }
             if self._sm[i] is not None:
                 args[self._h_map[i]["s"]] = self._sm[i]
-            self._g_map[i].execute(args, self._ws_map[i])
+            self._g_map[i].execute(args, self._ws_map[i], handle=h)
             prev = self._buf_map[i]
 
         # x3/x4: separate graph for residual input PReLU.
@@ -425,7 +481,7 @@ class FSRCNNXcuDNNRunner:
                 {self._h_res_in["x"]: prev,
                  self._h_res_in["s"]: self._sr_input,
                  self._h_res_in["out"]: self._buf_res_in},
-                self._ws_res_in,
+                self._ws_res_in, handle=h,
             )
             prev = self._buf_res_in
 
@@ -438,7 +494,7 @@ class FSRCNNXcuDNNRunner:
              self._h_res["W"]: self._Wr, self._h_res["b"]: self._br,
              self._h_res["skip"]: cropped, self._h_res["s"]: self._sr,
              self._h_res["out"]: self._buf_res},
-            self._ws_res,
+            self._ws_res, handle=h,
         )
 
         # Graph 7: sub-pixel conv
@@ -446,8 +502,15 @@ class FSRCNNXcuDNNRunner:
             {self._h_sp["x"]: self._buf_res,
              self._h_sp["W"]: self._Ws, self._h_sp["b"]: self._bs,
              self._h_sp["out"]: self._buf_sp},
-            self._ws_sp,
+            self._ws_sp, handle=h,
         )
 
         # Channel permute + pixel-shuffle to scale × resolution.
-        return F.pixel_shuffle(self._buf_sp[:, self._perm], self.scale)
+        # Clone before returning — the result aliases `self._buf_sp`,
+        # which the next forward() will overwrite. The CPU lock is
+        # released as soon as we return, so without the clone a parallel
+        # caller could start the next forward and mutate the returned
+        # view mid-read. (The clone is on the current CUDA stream and
+        # serialised by the lock above; safe even across threads.)
+        return F.pixel_shuffle(
+            self._buf_sp[:, self._perm], self.scale).clone()
