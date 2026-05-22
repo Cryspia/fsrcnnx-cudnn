@@ -173,9 +173,16 @@ def _tensor_to_frame_y(tensor: torch.Tensor, dst_frame: vs.VideoFrame) -> vs.Vid
 def _wrap_cudnn(clip: vs.VideoNode, runner, dev: torch.device) -> vs.VideoNode:
     """Wrap a FSRCNNXcuDNNRunner as a per-frame VapourSynth callback."""
     scale = runner.scale
+    # keep=True (BlankClip's "all-frames-share-one-buffer" memory
+    # optimisation) is unsafe when ModifyFrame's selector writes
+    # in-place: under CF>1, two worker threads can land in
+    # _inference simultaneously with the SAME f[1] backing buffer
+    # → both write through it → bottom-rows corruption on whichever
+    # frame happens to land second. keep=False forces a fresh
+    # output buffer per request, eliminating the race.
     out_clip = clip.std.BlankClip(
         width=clip.width * scale, height=clip.height * scale,
-        length=clip.num_frames, keep=True,
+        length=clip.num_frames, keep=False,
     )
 
     @torch.inference_mode()
@@ -183,9 +190,6 @@ def _wrap_cudnn(clip: vs.VideoNode, runner, dev: torch.device) -> vs.VideoNode:
         src = f[0]
         x = _frame_y_to_tensor(src, dev)  # already (1, 1, H, W) float32 [0,1]
         y = runner.forward(x).float()
-        # Skip f[1].copy() — vapoursynth's BlankClip frame is writable
-        # in the ModifyFrame selector; .copy() just memsets a fresh 4K
-        # buffer we'd overwrite anyway.
         return _tensor_to_frame_y(y, f[1])
 
     out = out_clip.std.ModifyFrame(clips=[clip, out_clip], selector=_inference)
@@ -275,12 +279,15 @@ def fsrcnnx_luma(
         )
     engine = _load_engine(engine_path, dev)
 
-    # Output clip: same format, 2× width and 2× height.
+    # Output clip: same format, 2× width and 2× height. keep=False —
+    # see _wrap_cudnn comment: BlankClip(keep=True) shares the same
+    # buffer across the whole clip, which races under ModifyFrame
+    # CF>1 (concurrent selector calls write through the SAME f[1]).
     out_clip = clip.std.BlankClip(
         width=clip.width * 2,
         height=clip.height * 2,
         length=clip.num_frames,
-        keep=True,
+        keep=False,
     )
 
     @torch.inference_mode()
@@ -525,14 +532,16 @@ def fsrcnnx_yuv(
                 clip.format.bits_per_sample,
                 sub_w, sub_h,
             )
+            # keep=False to avoid the ModifyFrame CF>1 race on shared
+            # output buffer (see _wrap_cudnn comment).
             out_clip = core.std.BlankClip(
                 clip=clip, width=out_w, height=out_h,
-                format=out_format.id, length=clip.num_frames, keep=True,
+                format=out_format.id, length=clip.num_frames, keep=False,
             )
         else:
             out_clip = core.std.BlankClip(
                 clip=clip, width=out_w, height=out_h,
-                length=clip.num_frames, keep=True,
+                length=clip.num_frames, keep=False,
             )
         max_val = float((1 << clip.format.bits_per_sample) - 1)
         # ColorRange-aware normalisation for krig's luma guide. limited
