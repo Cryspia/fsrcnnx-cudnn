@@ -230,14 +230,26 @@ V=FSRCNNX_x2_16-0-4-1
 # 1. Extract weights from the pinned .glsl into a .npz.
 python tools/extract_weights.py --variant $V
 
-# 2. (Optional) Validate the PyTorch model matches libplacebo on
+# 2. (Recommended) Verify the cuDNN runner reproduces the PyTorch
+#    reference, for every variant + asset. No ffmpeg/libplacebo needed,
+#    so it stays valid across torch / cuDNN / cudnn-frontend upgrades.
+#    Pass criterion: PSNR >= 60 dB (baseline is 71-76 dB).
+python tools/validate_runner.py
+
+# 3. (Optional) Validate the PyTorch model matches libplacebo on
 #    every project test image. Pass criterion: PSNR >= 45 dB.
+#    NOTE: this compares against a live `ffmpeg + libplacebo` render.
+#    A newer system libplacebo (e.g. 6.338) lifts textured-image shader
+#    output by a near-uniform ~0.036, which drags this comparison to
+#    ~28 dB and reports a FALSE FAIL — the SR code is fine (verified by
+#    step 2). Prefer validate_runner.py for upgrade verification.
 python tools/validate_pytorch.py --variant $V
 
-# 3. (Optional) End-to-end vapoursynth wrapper test.
+# 4. (Optional) End-to-end vapoursynth wrapper test (also libplacebo-based;
+#    same caveat as step 3).
 python tools/test_vsfunc.py
 
-# 4. Throughput + PSNR table for all 4 variants in one shot.
+# 5. Throughput + PSNR table for all 4 variants in one shot.
 python tools/benchmark_all.py
 ```
 

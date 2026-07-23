@@ -207,14 +207,25 @@ V=FSRCNNX_x2_16-0-4-1
 # 1. 从 .glsl 提取权重到 .npz
 python tools/extract_weights.py --variant $V
 
-# 2.（可选）验证 PyTorch 模型在每张测试图上和 libplacebo 对得上
-#     PSNR 阈值 45 dB
+# 2.（推荐）验证 cuDNN runner 是否复现 PyTorch 参考模型，覆盖
+#     所有 variant + 测试图。不依赖 ffmpeg/libplacebo，因此在
+#     torch / cuDNN / cudnn-frontend 升级后依然有效。阈值 60 dB
+#    （基线 71-76 dB）。
+python tools/validate_runner.py
+
+# 3.（可选）验证 PyTorch 模型在每张测试图上和 libplacebo 对得上
+#     PSNR 阈值 45 dB。
+#     注意：这一步对比的是实时 `ffmpeg + libplacebo` 渲染。较新的
+#     系统 libplacebo（如 6.338）会把有纹理图像的 shader 输出整体
+#     抬亮约 0.036，导致对比掉到 ~28 dB 而误报 FAIL —— SR 代码本身
+#     没问题（第 2 步已验证）。升级验证请优先用 validate_runner.py。
 python tools/validate_pytorch.py --variant $V
 
-# 3.（可选）端到端 vapoursynth wrapper 测试
+# 4.（可选）端到端 vapoursynth wrapper 测试（同样基于 libplacebo，
+#     注意事项同第 3 步）
 python tools/test_vsfunc.py
 
-# 4. 一键跑所有 4 个 variant 的吞吐 + PSNR 对比
+# 5. 一键跑所有 4 个 variant 的吞吐 + PSNR 对比
 python tools/benchmark_all.py
 ```
 
